@@ -123,10 +123,15 @@ func run(args []string) error {
 		if !confirm("Remove letin, its settings and its log from this Mac?") {
 			return nil
 		}
-		if err := core.Uninstall(d); err != nil {
-			return err
+		kept, err := core.Uninstall(d)
+		if err != nil {
+			return fmt.Errorf("not everything was removed: %w", err)
 		}
-		fmt.Println("letin is gone from this Mac.")
+		if kept {
+			fmt.Println("Nobody can visit this Mac any more. The letin command and the list of Macs you visit stay.")
+		} else {
+			fmt.Println("letin is gone from this Mac.")
+		}
 	case "agent":
 		return core.RunAgent(d)
 
@@ -215,6 +220,11 @@ func turnOn(d core.Dirs, args []string) error {
 }
 
 func printStatus(s core.Status) {
+	if !s.On && s.Running {
+		fmt.Printf("Access is ending: nobody new can connect, and %d open connection%s being closed.\n",
+			len(s.Connections), map[bool]string{true: " is", false: "s are"}[len(s.Connections) == 1])
+		return
+	}
 	if !s.On {
 		fmt.Println("Access is off. Nobody can connect.")
 		return
@@ -394,13 +404,16 @@ func setup(d core.Dirs, args []string) error {
 	if err != nil {
 		return err
 	}
+	if _, err := core.LoadMac(d); err == nil { // set up before, and perhaps on right now
+		if err := core.TurnOff(d); err != nil {
+			return err
+		}
+	}
 	warn, err := core.Setup(d, inv)
 	if err != nil {
 		return err
 	}
-	if err := core.SetMenuBar(d, true); err != nil {
-		warn = append(warn, "menu bar icon: "+err.Error())
-	}
+	menuErr := core.SetMenuBar(d, true)
 	var who []string
 	for _, v := range inv.Visitors {
 		who = append(who, v.Name)
@@ -412,8 +425,12 @@ func setup(d core.Dirs, args []string) error {
 	fmt.Println("  letin off       stop at once")
 	fmt.Println("  letin status    see who is connected")
 	if len(warn) > 0 {
-		fmt.Println("\nNot everything worked. letin tries again by itself:")
+		fmt.Println("\nOne relay could not be reached. The other is enough, and letin tries again by itself:")
 		printWarnings(warn)
+	}
+	if menuErr != nil {
+		fmt.Println("\nThe menu bar icon did not start. Everything else works without it. To try again: letin menubar on")
+		printWarnings([]string{menuErr.Error()})
 	}
 	return nil
 }

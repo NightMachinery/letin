@@ -102,14 +102,12 @@ func Update(d Dirs) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, n := range names {
-		if err := replaceProgram(filepath.Join(dir, n), filepath.Join(filepath.Dir(selfPath()), n)); err != nil {
-			return "", err
-		}
+	if err := replacePrograms(names, dir, filepath.Dir(selfPath())); err != nil {
+		return "", err
 	}
 	msg := "Updated to " + v + "."
 	if runtime.GOOS == "darwin" {
-		if jobLoaded(labelMenu) {
+		if on, _ := jobLoaded(labelMenu); on {
 			launchctl("kickstart", "-k", launchDomain()+"/"+labelMenu)
 		}
 		if s := GetStatus(d); s.On && s.Running {
@@ -147,7 +145,7 @@ func unpack(b []byte, dir string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, err = io.Copy(f, io.LimitReader(t, 200<<20))
+		_, err = io.Copy(f, t) // the archive's checksum was right, so its sizes are too
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
@@ -156,8 +154,10 @@ func unpack(b []byte, dir string) ([]string, error) {
 		}
 		names = append(names, n)
 	}
-	if !contains(names, "letin") {
-		return nil, errors.New("the archive does not contain letin")
+	for _, n := range programs() {
+		if !contains(names, n) {
+			return nil, errors.New("the archive lacks " + n + "; nothing was changed")
+		}
 	}
 	return names, nil
 }

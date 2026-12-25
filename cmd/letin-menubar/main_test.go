@@ -23,6 +23,7 @@ func TestMenuTexts(t *testing.T) {
 		count int
 	}{
 		{core.Status{}, "Access is off", "Nobody can connect", 0},
+		{core.Status{Running: true, Until: until, Connections: []core.ConnInfo{c("a")}}, "Access is ending…", "1 connection, from a", 1},
 		{core.Status{On: true, Until: until, Relay: "r"}, "Access is on until " + core.HumanTime(until), "No connections", 0},
 		{core.Status{On: true, Until: until}, "Access is on until " + core.HumanTime(until) + " (not reachable now)", "No connections", 0},
 		{core.Status{On: true, Until: until, Relay: "r", Connections: []core.ConnInfo{c("b"), c("a"), c("b")}}, "", "3 connections, from a, b", 3},

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -43,6 +44,10 @@ func TurnOn(d Dirs, dur time.Duration) (Status, error) {
 		default:
 			return Status{}, errors.New(out)
 		}
+	} else if !errors.Is(err, errNotRunning) { // stuck
+		if err := unloadJob(labelAgent); err != nil {
+			return Status{}, err
+		}
 	}
 	for try := 0; ; try++ {
 		if err := startJob(labelAgent, []string{selfPath(), "agent"}, d); err != nil {
@@ -60,13 +65,12 @@ func TurnOn(d Dirs, dur time.Duration) (Status, error) {
 	}
 }
 
-// waitStopped reports whether the background process went away in time.
+// waitStopped reports whether the background process is surely gone.
 func waitStopped(d Dirs) bool {
-	for range 100 {
-		if _, err := control(d, "status"); err != nil {
+	for end := time.Now().Add(12 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		if _, err := control(d, "status"); errors.Is(err, errNotRunning) {
 			return true
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 	return false
 }
@@ -99,7 +103,10 @@ func TurnOff(d Dirs) error {
 	}
 	// It is not running, only just starting, or stuck: macOS makes sure.
 	if err := unloadJob(labelAgent); err != nil {
-		return err
+		return fmt.Errorf("access may still be on: %w. Restart the Mac to be sure; it stays off after that", err)
+	}
+	if _, err := control(d, "status"); !errors.Is(err, errNotRunning) {
+		return errors.New("access may still be on: letin does not stop. Restart the Mac to be sure; it stays off after that")
 	}
 	if was {
 		appendLog(d, Event{Event: "off", Reason: "turned off"})
@@ -144,10 +151,8 @@ func Install() (dir string, err error) {
 	}
 	from := filepath.Dir(selfPath())
 	if from != dir {
-		for _, n := range []string{"letin", "letin-menubar"} {
-			if err := replaceProgram(filepath.Join(from, n), filepath.Join(dir, n)); err != nil {
-				return "", err
-			}
+		if err := replacePrograms(programs(), from, dir); err != nil {
+			return "", err
 		}
 	}
 	if contains(filepath.SplitList(os.Getenv("PATH")), dir) {
@@ -173,27 +178,46 @@ func Install() (dir string, err error) {
 	return dir, err
 }
 
-// replaceProgram swaps the file in one step, so a running copy is not disturbed.
-func replaceProgram(from, to string) error {
-	b, err := os.ReadFile(from)
-	if err != nil {
-		return err
+func programs() []string {
+	if runtime.GOOS == "darwin" {
+		return []string{"letin", "letin-menubar"}
 	}
-	tmp := to + ".new"
-	if err := os.WriteFile(tmp, b, 0o755); err != nil {
-		return err
-	}
-	return os.Rename(tmp, to)
+	return []string{"letin"}
 }
 
-// Uninstall ends access and removes everything letin put on this Mac.
-func Uninstall(d Dirs) error {
+// replacePrograms first puts every new file beside the old one, and only then
+// swaps them, so a full disk cannot leave half an update. A running copy is not
+// disturbed.
+func replacePrograms(names []string, from, to string) error {
+	for _, n := range names {
+		b, err := os.ReadFile(filepath.Join(from, n))
+		if err == nil {
+			err = os.WriteFile(filepath.Join(to, n+".new"), b, 0o755)
+		}
+		if err != nil {
+			for _, x := range names {
+				os.Remove(filepath.Join(to, x+".new"))
+			}
+			return err
+		}
+	}
+	for _, n := range names {
+		if err := os.Rename(filepath.Join(to, n+".new"), filepath.Join(to, n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Uninstall ends access and removes what letin put on this Mac. On a machine that
+// also visits others it keeps the program and that part, and reports so.
+func Uninstall(d Dirs) (kept bool, err error) {
 	if err := TurnOff(d); err != nil {
-		return err
+		return false, err
 	}
 	for _, l := range []string{labelAgent, labelMenu} {
 		if err := removeJob(l); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if b, err := os.ReadFile(rcPath()); err == nil && strings.Contains(string(b), rcMark) {
@@ -205,26 +229,34 @@ func Uninstall(d Dirs) error {
 		}
 		// Written in place: the file may be a link into a dotfiles folder.
 		if err := os.WriteFile(rcPath(), []byte(strings.Join(keep, "\n")), 0o644); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if exists(d.conf(fileVisitor)) { // this machine also visits others; keep that part
+		var errs []error
 		for _, n := range []string{fileConfig, fileHostKey, fileTunnelKey, fileAllowed, fileSSHD, filePending} {
-			os.Remove(d.conf(n))
+			errs = append(errs, os.Remove(d.conf(n)))
 		}
-		for _, n := range []string{fileAccess, fileLog, fileLog + ".old", "error.log"} {
-			os.Remove(d.state(n))
+		for _, n := range []string{fileAccess, fileBudget, fileLog, fileLog + ".old", "error.log"} {
+			errs = append(errs, os.Remove(d.state(n)))
 		}
-		return nil
+		for _, err := range errs {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+		}
+		return true, nil
 	}
 	for _, p := range []string{d.Config, d.State} {
 		if err := os.RemoveAll(p); err != nil {
-			return err
+			return false, err
 		}
 	}
 	dir := filepath.Dir(selfPath())
-	os.Remove(filepath.Join(dir, "letin-menubar"))
-	return os.Remove(filepath.Join(dir, "letin"))
+	if err := os.Remove(filepath.Join(dir, "letin-menubar")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return false, os.Remove(filepath.Join(dir, "letin"))
 }
 
 // AllowVisitor lets one more machine in, on this Mac and while access is on.

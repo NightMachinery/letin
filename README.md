@@ -12,8 +12,8 @@ letin off        # stop at once
   shared networks are no obstacle. With two relays, the second takes over when the first is out
   of reach.
 - **Needs no administrator password.** It uses the SSH server that ships with macOS, run in your
-  own account, one process per connection. Apple's Remote Login stays off, and no port is opened,
-  not even on the Mac itself.
+  own account, one process per connection. Apple's Remote Login stays off, and no port stays open
+  for others to find.
 - **Off means off.** When the time is up, or you say `letin off`, open connections are cut and
   the program ends. After a restart, access resumes only until its original end.
 - **The relay is not trusted.** It passes on encrypted traffic and holds no key to your Mac.
@@ -68,8 +68,9 @@ letin ssh her-mac                # or: letin ssh her-mac COMMAND
 
 `letin ssh-config` shows the one line that makes plain `ssh`, `scp` and `rsync` work.
 
-To visit from a second machine, add its key with `letin visitor add` before you make the invite, and
-copy the result over with `letin export her-mac` and `letin import`. To let a new machine in later,
+To visit from a second machine, install letin there too and add its `letin key` with
+`letin visitor add` on the first, before you make the invite. Once the Mac is registered, copy it
+over: `letin export her-mac | ssh second letin import`. To let a new machine in later,
 run `letin allowed add NAME KEY` on the Mac, then `letin visitor add` and `letin grant her-mac` on
 your side.
 
@@ -83,7 +84,8 @@ your ssh ── letin proxy ──▶ relay ◀── letin (background) ── 
 1. An invite holds the relays' addresses and fingerprints, the visitors' public keys, a single-use
    code and a secret.
 2. `letin setup` makes two keys on the Mac: one logs in to the relays, the other is the Mac's SSH
-   identity. The code registers the first with each relay, and is then used up.
+   identity. The code registers the first with each relay, and is then used up there. If two
+   machines ever use one invite, at different relays, `letin list` says so and accepts neither.
 3. The Mac's user name and SSH identity go back through the relay, sealed with the secret. The relay
    never sees the secret, so it can neither read them nor swap in an identity of its own.
 4. While access is on, the Mac keeps one connection to a relay. For each visit the relay asks for a

@@ -109,7 +109,7 @@ func LoadAccess(d Dirs) Access {
 	if readJSON(d.state(fileAccess), &a) != nil {
 		return Access{} // unreadable means off
 	}
-	if a.Until.After(time.Now().Add(MaxAccess + time.Hour)) {
+	if a.Until.After(time.Now().Add(MaxAccess+time.Hour)) || spent(d, a) {
 		return Access{}
 	}
 	return a

@@ -98,7 +98,22 @@ func NewRelay(dir string) (*Relay, error) {
 
 func (r *Relay) Fingerprint() string { return ssh.FingerprintSHA256(r.signer.PublicKey()) }
 
-func (r *Relay) save() error { return writeJSON(filepath.Join(r.dir, "relay.json"), r.st) }
+// change applies f to a copy of the list, stores it, and only then uses it. If
+// anything fails, the list stays as it was, in memory and on disk.
+func (r *Relay) change(f func(st *relayState) error) error {
+	st := relayState{Macs: slices.Clone(r.st.Macs), Invites: slices.Clone(r.st.Invites)}
+	if err := f(&st); err != nil {
+		return err
+	}
+	if err := writeJSON(filepath.Join(r.dir, "relay.json"), st); err != nil {
+		log.Print(err)
+		return errors.New("the relay could not store the change; nothing was changed")
+	}
+	r.st = st
+	return nil
+}
+
+const notRegistered = "not registered here"
 
 func (r *Relay) Serve(l net.Listener) error {
 	for {
@@ -298,30 +313,36 @@ func (r *Relay) enroll(codeHash string, payload []byte) error {
 	key := KeyLine(k)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n := slices.IndexFunc(r.st.Invites, func(i relayInvite) bool { return i.CodeHash == codeHash })
-	if n < 0 {
-		return errors.New("this invite was withdrawn")
-	}
-	inv := &r.st.Invites[n]
-	if inv.UsedBy != "" && inv.UsedBy != key {
-		return errors.New("this invite was already used by another machine; ask for a new one")
-	}
-	if slices.ContainsFunc(r.st.Macs, func(h relayMac) bool { return h.TunnelKey == key && h.Name != inv.Name }) {
-		return errors.New("this machine is already registered under another name")
-	}
-	if at := slices.IndexFunc(r.st.Macs, func(h relayMac) bool { return h.Name == inv.Name }); at >= 0 {
-		if inv.UsedBy == "" && !inv.Replace {
-			return errors.New("a machine with this name is already registered")
+	drop := ""
+	err = r.change(func(st *relayState) error {
+		n := slices.IndexFunc(st.Invites, func(i relayInvite) bool { return i.CodeHash == codeHash })
+		if n < 0 {
+			return errors.New("this invite was withdrawn")
 		}
-		if r.st.Macs[at].TunnelKey != key {
-			r.dropLocked(inv.Name)
+		inv := &st.Invites[n]
+		if inv.UsedBy != "" && inv.UsedBy != key {
+			return errors.New("this invite was already used by another machine; ask for a new one")
 		}
-		r.st.Macs = slices.Delete(r.st.Macs, at, at+1)
+		if slices.ContainsFunc(st.Macs, func(h relayMac) bool { return h.TunnelKey == key && h.Name != inv.Name }) {
+			return errors.New("this machine is already registered under another name")
+		}
+		if at := slices.IndexFunc(st.Macs, func(h relayMac) bool { return h.Name == inv.Name }); at >= 0 {
+			if inv.UsedBy == "" && !inv.Replace {
+				return errors.New("a machine with this name is already registered")
+			}
+			if st.Macs[at].TunnelKey != key {
+				drop = inv.Name
+			}
+			st.Macs = slices.Delete(st.Macs, at, at+1)
+		}
+		inv.UsedBy = key
+		st.Macs = append(st.Macs, relayMac{Name: inv.Name, TunnelKey: key, Visitors: inv.Visitors, Sealed: m.Sealed, LastSeen: time.Now().Unix()})
+		return nil
+	})
+	if err == nil && drop != "" {
+		r.dropLocked(drop)
 	}
-	inv.UsedBy = key
-	r.st.Macs = append(r.st.Macs, relayMac{Name: inv.Name, TunnelKey: key, Visitors: inv.Visitors, Sealed: m.Sealed, LastSeen: time.Now().Unix()})
-	log.Printf("enrolled %s", inv.Name)
-	return r.save()
+	return err
 }
 
 // dropLocked cuts a Mac's connections, and with them every visit in progress.
@@ -370,14 +391,14 @@ func (r *Relay) serveMac(c ssh.Conn, name, key string, reqs <-chan *ssh.Request)
 	}
 	if r.online[name] == link {
 		delete(r.online, name)
-		for i := range r.st.Macs {
-			if r.st.Macs[i].Name == name {
-				r.st.Macs[i].LastSeen = time.Now().Unix()
+		r.change(func(st *relayState) error {
+			for i := range st.Macs {
+				if st.Macs[i].Name == name {
+					st.Macs[i].LastSeen = time.Now().Unix()
+				}
 			}
-		}
-		if err := r.save(); err != nil {
-			log.Print(err)
-		}
+			return nil
+		})
 	}
 }
 
@@ -483,16 +504,17 @@ func (r *Relay) manage(q *ssh.Request, key string, admin bool) (any, error) {
 		if !m.Replace && slices.ContainsFunc(r.st.Macs, func(h relayMac) bool { return h.Name == m.Name }) {
 			return nil, fmt.Errorf("%s is already registered; use --replace to register it again", m.Name)
 		}
-		// A new invite for a name withdraws the older ones; stale ones go too.
-		r.st.Invites = slices.DeleteFunc(r.st.Invites, func(i relayInvite) bool {
-			return i.Name == m.Name || time.Now().Unix() > i.Expires
+		return nil, r.change(func(st *relayState) error {
+			// A new invite for a name withdraws the older ones; stale ones go too.
+			st.Invites = slices.DeleteFunc(st.Invites, func(i relayInvite) bool {
+				return i.Name == m.Name || time.Now().Unix() > i.Expires
+			})
+			if len(st.Invites) >= maxInvites {
+				return errors.New("too many open invites")
+			}
+			st.Invites = append(st.Invites, relayInvite{inviteMsg: m})
+			return nil
 		})
-		if len(r.st.Invites) >= maxInvites {
-			return nil, errors.New("too many open invites")
-		}
-		r.st.Invites = append(r.st.Invites, relayInvite{inviteMsg: m})
-		log.Printf("invite for %s", m.Name)
-		return nil, r.save()
 	case reqGrant:
 		var m grantMsg
 		if err := json.Unmarshal(q.Payload, &m); err != nil {
@@ -501,26 +523,32 @@ func (r *Relay) manage(q *ssh.Request, key string, admin bool) (any, error) {
 		if err := cleanKeys(m.Visitors); err != nil {
 			return nil, err
 		}
-		n := slices.IndexFunc(r.st.Macs, func(h relayMac) bool { return h.Name == m.Name })
-		if n < 0 {
-			return nil, errors.New("not registered here")
-		}
-		r.st.Macs[n].Visitors = m.Visitors
-		return nil, r.save()
+		return nil, r.change(func(st *relayState) error {
+			n := slices.IndexFunc(st.Macs, func(h relayMac) bool { return h.Name == m.Name })
+			if n < 0 {
+				return errors.New(notRegistered)
+			}
+			st.Macs[n].Visitors = m.Visitors
+			return nil
+		})
 	case reqRemove:
 		var m removeMsg
 		if err := json.Unmarshal(q.Payload, &m); err != nil {
 			return nil, errors.New("bad request")
 		}
-		before := len(r.st.Macs) + len(r.st.Invites)
-		r.st.Macs = slices.DeleteFunc(r.st.Macs, func(h relayMac) bool { return h.Name == m.Name })
-		r.st.Invites = slices.DeleteFunc(r.st.Invites, func(i relayInvite) bool { return i.Name == m.Name })
-		r.dropLocked(m.Name)
-		if before == len(r.st.Macs)+len(r.st.Invites) {
-			return nil, errors.New("not registered here")
+		err := r.change(func(st *relayState) error {
+			before := len(st.Macs) + len(st.Invites)
+			st.Macs = slices.DeleteFunc(st.Macs, func(h relayMac) bool { return h.Name == m.Name })
+			st.Invites = slices.DeleteFunc(st.Invites, func(i relayInvite) bool { return i.Name == m.Name })
+			if before == len(st.Macs)+len(st.Invites) {
+				return errors.New(notRegistered)
+			}
+			return nil
+		})
+		if err == nil {
+			r.dropLocked(m.Name)
 		}
-		log.Printf("removed %s", m.Name)
-		return nil, r.save()
+		return nil, err
 	}
 	return nil, errors.New("unknown request")
 }

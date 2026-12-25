@@ -26,7 +26,8 @@ const warnBefore = 10 * time.Minute
 // tryEarlier is how often a Mac on a later relay tries the earlier ones.
 var tryEarlier = time.Minute
 
-// Status is what `letin status` and the menu bar icon show.
+// Status is what `letin status` and the menu bar icon show. When access is no
+// longer on but the background process still runs, it is closing connections.
 type Status struct {
 	On          bool       `json:"on"`
 	Until       time.Time  `json:"until,omitzero"`
@@ -45,6 +46,7 @@ type agent struct {
 	mu       sync.Mutex
 	cfg      MacConfig
 	access   Access
+	budget   budget
 	relay    string
 	problem  string
 	notified time.Time // the end time the owner was already warned about
@@ -82,6 +84,8 @@ func RunAgent(d Dirs) error {
 		os.Remove(d.conf(fileAllowed))
 		return nil
 	}
+
+	a.budget = openBudget(d, a.access)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
@@ -133,7 +137,8 @@ func (a *agent) finish(reason string) {
 // watchClock compares with the wall clock every few seconds instead of setting
 // one long timer, because timers stand still while the Mac sleeps.
 func (a *agent) watchClock(ctx context.Context) {
-	t := time.NewTicker(3 * time.Second)
+	t := time.NewTicker(time.Second)
+	saved := time.Now()
 	defer t.Stop()
 	for {
 		select {
@@ -143,8 +148,13 @@ func (a *agent) watchClock(ctx context.Context) {
 		}
 		a.mu.Lock()
 		acc, told, ending := a.access, a.notified, a.cfg.Notify.Ending
+		on, left := a.onLocked(), a.budget.left()
+		if !on || time.Since(saved) > time.Minute {
+			a.budget.save(a.d)
+			saved = time.Now()
+		}
 		a.mu.Unlock()
-		if !acc.On() {
+		if !on {
 			a.finish("time was up")
 			return
 		}
@@ -159,7 +169,7 @@ func (a *agent) watchClock(ctx context.Context) {
 		if acc.Until.Sub(acc.Since) <= 2*warnBefore {
 			lead = time.Minute
 		}
-		if left := time.Until(acc.Until.Round(0)); left <= lead {
+		if left = min(left, time.Until(acc.Until.Round(0))); left <= lead {
 			msg := fmt.Sprintf("Access to this Mac ends at %s.", acc.Until.Local().Format("15:04"))
 			if a.door.warn(msg+" To extend it, its owner can run: letin on 1d") && !told.Equal(acc.Until) {
 				a.mu.Lock()
@@ -210,18 +220,21 @@ func (a *agent) reload() error {
 	a.door.setVisitors(cfg.Visitors)
 	a.door.resetWarnings()
 	a.mu.Lock()
-	a.cfg, a.access = cfg, acc
+	a.cfg, a.access, a.budget = cfg, acc, openBudget(a.d, acc)
 	close(a.changed)
 	a.changed = make(chan struct{})
 	a.mu.Unlock()
 	return nil
 }
 
+// onLocked needs both clocks to agree that there is time left.
+func (a *agent) onLocked() bool { return a.access.On() && a.budget.left() > 0 }
+
 func (a *agent) status() Status {
 	conns := a.door.list()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return Status{On: a.access.On(), Until: a.access.Until, Running: true, Relay: a.relay, Problem: a.problem, Connections: conns}
+	return Status{On: a.onLocked() && a.reason == "", Until: a.access.Until, Running: true, Relay: a.relay, Problem: a.problem, Connections: conns}
 }
 
 // --- the connection to a relay ---
@@ -368,7 +381,7 @@ func (a *agent) receive(c *relayConn) {
 			continue
 		}
 		a.mu.Lock()
-		on := a.access.On()
+		on := a.onLocked()
 		a.mu.Unlock()
 		if !on {
 			ch.Reject(ssh.ConnectionFailed, "access is off")
@@ -488,13 +501,20 @@ func (a *agent) serveControl(l net.Listener) {
 	}
 }
 
+// errNotRunning means that surely no background process listens. Any other
+// error leaves that open: it may be stuck.
+var errNotRunning = errors.New("letin is not running in the background")
+
 func control(d Dirs, cmd string) (string, error) {
 	c, err := net.DialTimeout("unix", d.state(fileSock), 2*time.Second)
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+		return "", errNotRunning
+	}
 	if err != nil {
 		return "", err
 	}
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(10 * time.Second))
+	c.SetDeadline(time.Now().Add(5 * time.Second))
 	fmt.Fprintln(c, cmd)
 	return bufio.NewReader(c).ReadString('\n')
 }

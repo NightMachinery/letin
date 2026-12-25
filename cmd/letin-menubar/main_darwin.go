@@ -45,14 +45,14 @@ func ready() {
 		defer mu.Unlock()
 		s := core.GetStatus(dirs)
 		text, who, n := describe(s)
-		key := fmt.Sprint(text, who, n, s.On)
+		key := fmt.Sprint(text, who, n, s.On, s.Running)
 		if key == last {
 			return
 		}
 		last = key
 		state.SetTitle(text)
 		conns.SetTitle(who)
-		if s.On {
+		if s.On || s.Running { // closed only when it surely is
 			systray.SetTemplateIcon(onIcon, onIcon)
 			stop.Enable()
 		} else {
@@ -154,11 +154,13 @@ func (s *switcher) stop() (string, error) {
 
 // describe returns the two status lines and the number of connections.
 func describe(s core.Status) (text, who string, n int) {
-	if !s.On {
+	if !s.On && !s.Running {
 		return "Access is off", "Nobody can connect", 0
 	}
 	text = "Access is on until " + core.HumanTime(s.Until)
-	if s.Relay == "" {
+	if !s.On {
+		text = "Access is ending…"
+	} else if s.Relay == "" {
 		text += " (not reachable now)"
 	}
 	n = len(s.Connections)

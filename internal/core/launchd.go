@@ -80,8 +80,17 @@ func launchDomain() string {
 	return fmt.Sprintf("user/%d", os.Getuid())
 }
 
-func jobLoaded(label string) bool {
-	return exec.Command("/bin/launchctl", "print", launchDomain()+"/"+label).Run() == nil
+// jobLoaded asks macOS about a job. An error means that it did not say.
+func jobLoaded(label string) (bool, error) {
+	out, err := exec.Command("/bin/launchctl", "print", launchDomain()+"/"+label).CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	var x *exec.ExitError
+	if errors.As(err, &x) && (x.ExitCode() == 113 || strings.Contains(string(out), "Could not find service")) {
+		return false, nil
+	}
+	return false, fmt.Errorf("macOS does not say whether %s runs: %v %s", label, err, printable(string(out)))
 }
 
 // startJob installs a job and starts it now. It also starts at every login.
@@ -96,7 +105,10 @@ func startJob(label string, args []string, d Dirs) error {
 	}
 	want := plist(label, args, env, d.state("error.log"))
 	have, _ := os.ReadFile(p)
-	loaded := jobLoaded(label)
+	loaded, err := jobLoaded(label)
+	if err != nil {
+		return err
+	}
 	if !bytes.Equal(want, have) {
 		if err := writeFile(p, want); err != nil {
 			return err
@@ -119,17 +131,21 @@ func startJob(label string, args []string, d Dirs) error {
 }
 
 func unloadJob(label string) error {
-	if !jobLoaded(label) {
-		return nil
-	}
-	launchctl("bootout", launchDomain()+"/"+label)
-	for range 100 { // it ends the open connections first
-		if !jobLoaded(label) {
+	var stopErr error
+	for try := range 350 { // macOS gives it 20 seconds to end the open connections
+		loaded, err := jobLoaded(label)
+		if err != nil {
+			return err
+		}
+		if !loaded {
 			return nil
+		}
+		if try == 0 {
+			stopErr = launchctl("bootout", launchDomain()+"/"+label)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("macOS did not stop %s", label)
+	return fmt.Errorf("macOS did not stop %s (%v)", label, stopErr)
 }
 
 // removeJob deletes the file first: the menu bar program asks for its own

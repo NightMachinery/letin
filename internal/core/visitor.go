@@ -167,10 +167,8 @@ func MakeInvite(d Dirs, name string, valid time.Duration, replace bool) (inv Inv
 	if err := readJSON(d.conf(fileInvites), &open); err != nil {
 		return inv, nil, err
 	}
-	// A new invite for a name withdraws the older ones, here as on the relays.
-	open = slices.DeleteFunc(open, func(o openInvite) bool {
-		return o.Name == name || o.Expires < time.Now().Add(-MaxAccess).Unix()
-	})
+	open = slices.DeleteFunc(open, func(o openInvite) bool { return o.Expires < time.Now().Add(-MaxAccess).Unix() })
+	mine := func(o openInvite) bool { return string(o.Secret) == string(inv.Secret) }
 	open = append(open, openInvite{Name: name, Secret: inv.Secret, Expires: inv.Expires})
 	if err := writeJSON(d.conf(fileInvites), open); err != nil {
 		return inv, nil, err
@@ -190,6 +188,14 @@ func MakeInvite(d Dirs, name string, valid time.Duration, replace bool) (inv Inv
 			continue
 		}
 		inv.Relays = append(inv.Relays, InviteRelay(r))
+	}
+	// Once a relay took it, it withdraws the older ones for this name, here as
+	// there. Otherwise the older ones stay as they were.
+	open = slices.DeleteFunc(open, func(o openInvite) bool {
+		return o.Name == name && mine(o) == (len(inv.Relays) == 0)
+	})
+	if err := writeJSON(d.conf(fileInvites), open); err != nil {
+		return inv, nil, err
 	}
 	if len(inv.Relays) == 0 {
 		return inv, nil, errors.New(strings.Join(warnings, "\n"))
@@ -351,12 +357,18 @@ func Grant(d Dirs, name string) (warnings []string, err error) {
 		keys = append(keys, v.Key)
 	}
 	errs, err := eachRelay(d, c, func(_ int, conn *relayConn) error { return call(conn, reqGrant, grantMsg{name, keys}, nil) })
+	if err != nil {
+		return nil, err
+	}
 	for i, e := range errs {
 		if e != nil {
 			warnings = append(warnings, fmt.Sprintf("relay %s: %s", c.Relays[i].Name, explain(e)))
 		}
 	}
-	return warnings, err
+	if len(warnings) == len(c.Relays) {
+		return warnings, errors.New("no relay was changed")
+	}
+	return warnings, nil
 }
 
 // RemoveMac takes a Mac off the relays and forgets it here.
@@ -370,9 +382,12 @@ func RemoveMac(d Dirs, name string) (warnings []string, err error) {
 		return nil, err
 	}
 	for i, e := range errs {
-		if e != nil {
+		if e != nil && e.Error() != notRegistered { // gone already is fine
 			warnings = append(warnings, fmt.Sprintf("relay %s: %s", c.Relays[i].Name, explain(e)))
 		}
+	}
+	if len(warnings) > 0 { // keep it in the list, so that it is not forgotten
+		return warnings, fmt.Errorf("%s is not removed everywhere; run this again when every relay can be reached", name)
 	}
 	c.Macs = slices.DeleteFunc(c.Macs, func(m MacEntry) bool { return m.Name == name })
 	var open []openInvite
@@ -424,7 +439,10 @@ func Proxy(d Dirs, name string) error {
 			why = append(why, r.Name+": "+explain(err))
 			continue
 		}
+		// The Mac may let a crowd wait for up to 23 seconds.
+		slow := time.AfterFunc(35*time.Second, func() { conn.Close() })
 		ch, reqs, err := conn.OpenChannel(chanDial, dialData(name))
+		slow.Stop()
 		if err != nil {
 			conn.Close()
 			var oe *ssh.OpenChannelError
@@ -484,6 +502,11 @@ func AddVisitor(d Dirs, name, key string) error {
 	return c.Save(d)
 }
 
+type exported struct {
+	MacEntry
+	Relays []RelayConfig
+}
+
 // ExportMac and ImportMac carry a confirmed Mac to another of your machines.
 func ExportMac(d Dirs, name string) (string, error) {
 	c, err := LoadVisitor(d)
@@ -494,15 +517,16 @@ func ExportMac(d Dirs, name string) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("%s is not known here; see: letin list", name)
 	}
-	b, err := json.Marshal(m)
+	b, err := json.Marshal(exported{*m, c.Relays})
 	return string(b), err
 }
 
 func ImportMac(d Dirs, line string) (string, error) {
-	var m MacEntry
-	if err := json.Unmarshal([]byte(line), &m); err != nil {
+	var x exported
+	if err := json.Unmarshal([]byte(line), &x); err != nil {
 		return "", errors.New("this is not the output of letin export")
 	}
+	m := x.MacEntry
 	if err := checkName(m.Name); err != nil {
 		return "", err
 	}
@@ -517,6 +541,11 @@ func ImportMac(d Dirs, line string) (string, error) {
 	c, err := LoadVisitor(d)
 	if err != nil {
 		return "", err
+	}
+	for _, r := range x.Relays { // those it does not know yet
+		if checkName(r.Name) == nil && !slices.ContainsFunc(c.Relays, func(o RelayConfig) bool { return o.Name == r.Name }) {
+			c.Relays = append(c.Relays, r)
+		}
 	}
 	c.setMac(m)
 	return m.Name, c.Save(d)
