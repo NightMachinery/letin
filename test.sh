@@ -5,16 +5,19 @@ cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 go vet ./...
+go test -race ./cmd/... &
+menu=$!
 go test -race -c -o "$out/t" ./internal/core
-fail=0
+fail=0 jobs=
 for t in $("$out/t" -test.list .); do
 	(
 		code=0
 		(cd internal/core && exec "$out/t" -test.run "^$t\$" -test.v -test.timeout "${LIMIT:-45s}") >"$out/$t.log" 2>&1 || code=$?
 		echo "$code" >"$out/$t.code"
 	) &
+	jobs="$jobs $!"
 done
-wait
+wait $jobs
 for c in "$out"/*.code; do
 	n=$(basename "$c" .code)
 	if [ "$(cat "$c")" = 0 ]; then
@@ -25,4 +28,5 @@ for c in "$out"/*.code; do
 		grep -vE '^(goroutine |created by|	/opt|internal/poll|net\.|sync\.|runtime\.)' "$out/$n.log" | head -"${LINES_SHOWN:-25}"
 	fi
 done
+wait "$menu" || fail=1
 exit $fail

@@ -3,8 +3,11 @@
 package main
 
 import (
+	"context"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,5 +39,47 @@ func TestMenuTexts(t *testing.T) {
 	}
 	if string(icon(true)) == string(icon(false)) || !strings.HasPrefix(string(icon(true)), "\x89PNG") {
 		t.Error("icons")
+	}
+}
+
+func TestStopWinsOverAnUnfinishedAllow(t *testing.T) {
+	var mu sync.Mutex
+	var ran []string
+	started := make(chan struct{}, 10)
+	s := &switcher{run: func(ctx context.Context, a ...string) (string, error) {
+		if a[0] == "on" {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(20 * time.Second): // an offline Mac
+			}
+		}
+		mu.Lock()
+		ran = append(ran, a[0])
+		mu.Unlock()
+		return "", nil
+	}}
+	allowed := make(chan error, 1)
+	go func() { _, err := s.allow(); allowed <- err }()
+	<-started
+	s.allow() // a second click changes nothing
+	began := time.Now()
+	if _, err := s.stop(); err != nil || time.Since(began) > time.Second {
+		t.Errorf("stop took %s, %v", time.Since(began), err)
+	}
+	if err := <-allowed; err != nil {
+		t.Errorf("a stopped allow showed an error: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(ran, []string{"off"}) {
+		t.Errorf("ran %v", ran)
+	}
+	go s.allow() // and it can be allowed again
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Error("cannot allow after stop")
 	}
 }
